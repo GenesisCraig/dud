@@ -143,6 +143,18 @@ class DudTest(unittest.TestCase):
         line = next(l for l in run("--csv", self.root).splitlines() if l.startswith('"'))
         self.assertEqual(line, f'"{self.root}",1,1,0.00,0,')
 
+    def test_csv_formula_prefix_is_escaped(self):
+        formula_dir = os.path.join(self.root, " =SUM")
+        os.mkdir(formula_dir)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            line = next(l for l in run("--csv", " =SUM").splitlines()
+                        if l.startswith('"'))
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(line, '"\' =SUM",0,0,0.00,0,')
+
     def test_csv_output_is_only_csv(self):
         sparse_file(os.path.join(self.root, "big"), 5 * 2**30)  # 5,120 MB would split under a locale
         rows = list(csv.reader(io.StringIO(run("--csv", self.root))))

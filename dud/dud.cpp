@@ -20,6 +20,7 @@
 #include <ctime>
 #include <filesystem>
 #include <chrono>
+#include <exception>
 #include "dud.h"
 
 using namespace std;
@@ -41,6 +42,9 @@ mutex resultLock;
 // For locking the <c>cout</c> object so out printing doesn't get scrambled.
 mutex coutLock;
 
+// For locking <c>cerr</c> so worker error messages don't get scrambled.
+mutex cerrLock;
+
 // Vectors for 
 vector<string> queue;
 vector<string> result;
@@ -60,8 +64,9 @@ struct DirInfo {
 };
 
 void worker(short);
-DirInfo getDirectoryInfo(string);
-void printOutput(DirInfo, string);
+DirInfo getDirectoryInfo(const string&);
+void printOutput(const DirInfo&, const string&);
+string escapeCsvField(const string&);
 
 // <summary>Prints usage to <c>out</c>: <c>cout</c> when asked for with -h, <c>cerr</c> when it's an error.</summary>
 void printUsage(ostream& out)
@@ -95,7 +100,7 @@ int main(int argc, char *argv[])
 
 	// Compare as string; argv[1] == "--csv" would compare char* pointers and never match.
 	string firstArg = argv[1];
-	short firstPathArg = 1;
+	int firstPathArg = 1;
 	if (firstArg == "--csv") {
 		csvOut = true;
 		firstPathArg = 2;
@@ -108,9 +113,9 @@ int main(int argc, char *argv[])
 	unsigned long  const hardware_threads = std::thread::hardware_concurrency();
 	unsigned long  const num_threads = min(hardware_threads != 0 ? hardware_threads : 2, max_threads);
 
-	vector<thread> threads(num_threads - 1);
+	vector<thread> threads(num_threads);
 
-	for (short k = firstPathArg; k < argc; ++k) {
+	for (int k = firstPathArg; k < argc; ++k) {
 		string item = argv[k];
 		size_t found = item.find("*");
 		if (found != std::string::npos) {
@@ -135,12 +140,12 @@ int main(int argc, char *argv[])
 	high_resolution_clock::time_point tbegin = high_resolution_clock::now();
 
 	// Generate an appropriate number of worker threads
-	for (i = 0; i < (num_threads - 1); ++i) {
+	for (i = 0; i < num_threads; ++i) {
 		threads[i] = thread(worker, i);
 	}
 
 	// Wait for threads to finish their work
-	for (i = 0; i < (num_threads - 1); ++i) {
+	for (i = 0; i < num_threads; ++i) {
 		threads[i].join();
 	}
 	high_resolution_clock::time_point tend = high_resolution_clock::now();
@@ -170,16 +175,25 @@ void worker(short myThreadNumber)
 		}
 		queueLock.unlock();
 		if (gotIt == true) {
-			if (fs::exists(myPath)) {
-				DirInfo thisDirectory = getDirectoryInfo(myPath);
-				//cout << "\n Thread " << myThreadNumber << " got path " << myPath << endl;
-				coutLock.lock();
-				if (csvOut == true) {
-					printOutput(thisDirectory, "csv");
-				} else {
-					printOutput(thisDirectory, "txt");
+			try {
+				if (fs::exists(myPath)) {
+					DirInfo thisDirectory = getDirectoryInfo(myPath);
+					//cout << "\n Thread " << myThreadNumber << " got path " << myPath << endl;
+					lock_guard<mutex> outputLock(coutLock);
+					if (csvOut == true) {
+						printOutput(thisDirectory, "csv");
+					} else {
+						printOutput(thisDirectory, "txt");
+					}
 				}
-				coutLock.unlock();
+			}
+			catch (const fs::filesystem_error& error) {
+				lock_guard<mutex> errorLock(cerrLock);
+				cerr << "Cannot scan '" << myPath << "': " << error.what() << '\n';
+			}
+			catch (const exception& error) {
+				lock_guard<mutex> errorLock(cerrLock);
+				cerr << "Cannot scan '" << myPath << "': " << error.what() << '\n';
 			}
 		}
 	}
@@ -189,7 +203,7 @@ void worker(short myThreadNumber)
 /** This is the primary effort generator that iterates through a directory structure and gathers information.
 * @TODO move collecting the current time to a global variable, and then use it here for determining age.
 */
-DirInfo getDirectoryInfo(string myPath)
+DirInfo getDirectoryInfo(const string& myPath)
 {
 	DirInfo d;
 	d.path = myPath;
@@ -199,7 +213,8 @@ DirInfo getDirectoryInfo(string myPath)
 	(time_t)0;
 	dirNewestTime = (time_t)0;
 
-	for (auto& p : fs::recursive_directory_iterator(myPath)) {
+	for (auto& p : fs::recursive_directory_iterator(
+		myPath, fs::directory_options::skip_permission_denied)) {
 		if (fs::is_regular_file(p)) {
 			d.dirSizesB += fs::file_size(p);
 			d.dirFileCount++;
@@ -227,9 +242,33 @@ DirInfo getDirectoryInfo(string myPath)
 	return d;
 };
 
+string escapeCsvField(const string& field)
+{
+	string escaped = field;
+	size_t firstVisible = 0;
+	while (firstVisible < escaped.size()) {
+		unsigned char ch = static_cast<unsigned char>(escaped[firstVisible]);
+		if (ch > 32 && ch != 127) {
+			break;
+		}
+		++firstVisible;
+	}
+	if (firstVisible < escaped.size() &&
+		(escaped[firstVisible] == '=' || escaped[firstVisible] == '+' ||
+		escaped[firstVisible] == '-' || escaped[firstVisible] == '@')) {
+		escaped.insert(escaped.begin(), '\'');
+	}
+	size_t position = 0;
+	while ((position = escaped.find('"', position)) != string::npos) {
+		escaped.replace(position, 1, "\"\"");
+		position += 2;
+	}
+	return escaped;
+}
+
 /** Prints output to the console
 */
-void printOutput(DirInfo d, string format)
+void printOutput(const DirInfo& d, const string& format)
 {
 	if (format == "txt") {
 		cout.imbue(std::locale(""));
@@ -241,7 +280,7 @@ void printOutput(DirInfo d, string format)
 		cout << setw(12) << d.dirDaysStale
 			<< setw(10) << d.dirFlag << endl;
 	} else {
-		cout << "\"" << d.path << "\"," << d.dirFileCount << "," << d.dirDirCount << ",";
+		cout << "\"" << escapeCsvField(d.path) << "\"," << d.dirFileCount << "," << d.dirDirCount << ",";
 		cout << setprecision(2) << fixed << (d.dirSizesB / (1024.0 * 1024.0)) << ",";
 		cout << d.dirDaysStale << "," << d.dirFlag << endl;
 	}
